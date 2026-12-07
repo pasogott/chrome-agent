@@ -188,6 +188,7 @@ async def launch_browser(
     # registered it as theirs and started a second supervisor on the winner
     # -- two labellers on one tab, the runaway title loop of 2026-11-21.
     lock_fd = await _acquire_launch_lock()
+    guard = None
     try:
         # Prune truly-dead instances first (fallback for browsers whose supervisor
         # was killed, and for headless instances which have no supervisor), and
@@ -291,16 +292,25 @@ async def launch_browser(
             args.extend(a for a in OFFSCREEN_ARGS if a not in args)
 
         # Phase 4: Launch subprocess
+        # A session of its own: the browser outlives the command that launched it. Codex ends a command by killing
+        # its process group, sandboxed or not (measured 2026-12-07: Chrome was gone the moment `launch` returned, as
+        # it was when the launch's process group was killed by hand). Ownership, not the process group, decides when
+        # an agent's browser stops.
         process = subprocess.Popen(
             args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=env,
+            start_new_session=True,
         )
         # Capture the process's start-time identity token immediately, while the
         # PID is guaranteed to still be this process (wrapper installs can exit
         # fast). (pid, pid_start) lets liveness checks detect PID recycling.
         pid_start = process_start_time(pid=process.pid)
+        # Until it is registered and handed to its supervisor, a guard ends it if this launch does not get there
+        # (interrupted, killed with its process group, or failed): review of 8255123.
+        from .startup_guard import StartupGuard
+        guard = StartupGuard.start(process.pid, pid_start)
         logger.info("Launched Chrome PID %d on port %d", process.pid, port)
 
         # Phase 5: Wait for CDP port to be ready
@@ -336,9 +346,29 @@ async def launch_browser(
                 f"Port {port} is served by a different browser ({holder or 'unknown profile'}); "
                 f"this launch's Chrome could not take it. Launch again without --port, or pick a free port."
             )
+    except BaseException:
+        if guard is not None:
+            guard.abandon()
+        raise
     finally:
         _release_launch_lock(lock_fd)
 
+    try:
+        instance_info = await _register_and_hand_over(
+            process=process, status=status, port=port, session_dir=session_dir, registry_path=registry_path,
+            pid_start=pid_start, instance_name=instance_name, launch_record=launch_record, owner=owner,
+            working_dir=working_dir, env=env, headless=headless, pin_to_desktop=pin_to_desktop, desktop=desktop,
+            draw_border=draw_border)
+    except BaseException:
+        guard.abandon()
+        raise
+    guard.release()
+    return instance_info
+
+
+async def _register_and_hand_over(*, process, status, port, session_dir, registry_path, pid_start, instance_name,
+                                  launch_record, owner, working_dir, env, headless, pin_to_desktop, desktop,
+                                  draw_border):
     # Phase 6: Pin to desktop (Linux/X11, best-effort)
     # (Not for a browser sent to another display -- a restored one on a
     # virtual display -- which has no place on this display's desktops.)
