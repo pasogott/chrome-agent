@@ -454,3 +454,92 @@ def test_restore_display_default_follows_the_caller(monkeypatch):
     assert cli._restore_display() is None  # where it was saved
     monkeypatch.setenv("CHROME_AGENT_DISPLAY", "virtual")
     assert cli._restore_display() == "virtual"
+
+
+ACQUIRE_AND_HANG = """
+import sys, chrome_agent.virtual_display as vd
+vd.STATE_DIR = sys.argv[1]
+vd._read_record = lambda display: None  # the launch never sees its display ready: it waits in _start (the keeper, its own process, does)
+vd.FIRST_DISPLAY = vd.LAST_DISPLAY = int(sys.argv[2])
+vd.acquire_display()
+"""
+
+
+def test_a_launcher_killed_while_xvfb_starts_leaves_a_display_its_keeper_removes(display_dir):
+    """Before: the record and the keeper came only once the server answered, so a launcher killed in between (its
+    group killed, as Codex ends a command) left a detached Xvfb that nothing recorded or would ever stop."""
+    number = next(n for n in range(150, 170) if vd._number_free(n))
+    display = f":{number}"
+    child = subprocess.Popen([sys.executable, "-c", ACQUIRE_AND_HANG, str(display_dir), str(number)],
+                             start_new_session=True, env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (os.path.exists(vd._record_path(display)) and display_running(display)):
+            time.sleep(0.05)
+        assert os.path.exists(vd._record_path(display)) and display_running(display)
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=10)
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=10)
+    assert vd.is_managed(display) and vd._keeper_pids(display)  # recorded, with its keeper, after the launcher died
+    _expire_claim(display)
+    deadline = time.monotonic() + vd.CHECK_INTERVAL * 6
+    while display_running(display) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not display_running(display)
+
+
+# ---- review of f2ba3c4: a keeper owns one server; a pending display is never handed out; a failed start keeps its log ----
+
+def _sleeper():
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    from chrome_agent.utils import process_start_time
+    for _ in range(50):
+        if process_start_time(pid=p.pid):
+            break
+        time.sleep(0.02)
+    return p, {"display": ":151", "pid": p.pid, "start": process_start_time(pid=p.pid), "argv": ["Xvfb"], "ready": True}
+
+
+def test_a_keeper_never_touches_a_server_that_took_its_number_later(display_dir, monkeypatch):
+    import threading
+    monkeypatch.setattr(vd, "CHECK_INTERVAL", 0.1)
+    old, mine = _sleeper()
+    new, theirs = _sleeper()
+    try:
+        vd._write_record(":151", mine)
+        t = threading.Thread(target=vd.keep, args=(":151", mine), daemon=True)
+        t.start()
+        vd._write_record(":151", theirs)  # another server took :151, recorded, claimed, with its log
+        vd.claim(":151")
+        log = os.path.join(str(display_dir), "151.log")
+        open(log, "w").close()
+        t.join(timeout=5)
+        assert not t.is_alive()
+        assert vd._read_record(":151")["pid"] == new.pid and os.path.exists(vd._claim_path(":151")) and os.path.exists(log)
+        assert new.poll() is None
+    finally:
+        for p in (old, new):
+            p.kill(); p.wait()
+
+
+def test_a_pending_display_is_never_handed_out(display_dir, monkeypatch):
+    p, rec = _sleeper()
+    try:
+        vd._write_record(":151", dict(rec, ready=False))
+        monkeypatch.setattr(vd, "_server_alive", lambda r: True)
+        monkeypatch.setattr(vd, "_start", lambda n: None)
+        monkeypatch.setattr(vd, "_number_free", lambda n: True)
+        with pytest.raises(vd.VirtualDisplayError):
+            vd.acquire_display()
+    finally:
+        os.remove(vd._record_path(":151"))
+        p.kill(); p.wait()
+
+
+def test_a_start_that_fails_keeps_its_log_and_leaves_no_record(display_dir, monkeypatch):
+    monkeypatch.setattr(vd.shutil, "which", lambda name: "/bin/false" if name == "Xvfb" else shutil.which(name))
+    vd.start_and_keep(":152")
+    assert vd._read_record(":152") is None and os.path.exists(os.path.join(str(display_dir), "152.log"))
