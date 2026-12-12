@@ -11,6 +11,7 @@ Usage: chrome-agent <command> [args...]
 import asyncio
 import json
 import os
+import re
 import sys
 
 from .audio import AUDIO_CHOICES, MIC_CHOICES, describe as describe_audio
@@ -19,7 +20,7 @@ from .audio import AUDIO_CHOICES, MIC_CHOICES, describe as describe_audio
 # Operational commands -- checked first during routing
 OPERATIONAL_COMMANDS = {
     "launch", "status", "attach", "help", "cleanup", "stop", "guide", "completions",
-    "save", "restore", "snapshots", "keep", "move",
+    "save", "restore", "snapshots", "keep", "move", "human",
 }
 
 DISPLAY_CHOICES = ("virtual", "desktop")
@@ -261,7 +262,8 @@ def _print_static_usage() -> None:
     print("Operational commands:")
     print("  launch [--display virtual|desktop] [--keep] [--headless] [--port PORT]")
     print("         [--audio silent|speakers] [--mic silent|real]")
-    print("         [--fingerprint PATH] [--no-window-border] [-- CHROME_ARGS]       Launch Chrome")
+    print("         [--fingerprint PATH] [--no-window-border] [--quiet-page] [--workspace N|spare]")
+    print("         [-- CHROME_ARGS]                                       Launch Chrome")
     print("  status [<instance>]                                    List instances: display, owner, tabs")
     print("  status --unregistered                                  List chrome-agent browsers missing from the registry")
     print("  attach <instance> [+Event ...] [TARGET]                Attach for events")
@@ -279,6 +281,8 @@ def _print_static_usage() -> None:
     print("  restore ... [--display virtual|desktop] [--keep]       From an agent: virtual display, owned (as launch)")
     print("  restore ... [--audio speakers] [--mic real]            Sound as for launch (silent by default)")
     print("  snapshots [list|show|rm|export-key|import-key]         Manage saved snapshots")
+    print("  human <instance> <action> ... [--seed N] [--record FILE]   Act as a person: real input,")
+    print("         human timing (move, click, scroll, type, paste, choose-file, key, read, ...)")
     print("  guide [--path]                                         Print this tool's agent guide")
     print("  completions <zsh|instances|methods|events> [<instance>]  Shell completion and its data")
     print()
@@ -387,8 +391,10 @@ async def _run_launch(args: list[str]) -> None:
     headless = False
     port_override = None
     window_border = True
+    quiet_page = False
     display = None
     keep = False
+    workspace = None
     audio = mic = "silent"
     extra_args = []
     i = 0
@@ -399,6 +405,16 @@ async def _run_launch(args: list[str]) -> None:
             break
         elif args[i] == "--display":
             display = _parse_display(args, i)
+            i += 2
+        elif args[i] == "--workspace":
+            from .workspace import WorkspaceError, parse_workspace
+            try:
+                if i + 1 >= len(args):
+                    raise WorkspaceError("--workspace takes a workspace number (0, 1, ...) or spare")
+                workspace = parse_workspace(args[i + 1])
+            except WorkspaceError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
             i += 2
         elif args[i] == "--keep":
             keep = True
@@ -416,6 +432,13 @@ async def _run_launch(args: list[str]) -> None:
             headless = True
             i += 1
         elif args[i] == "--no-window-border":
+            window_border = False
+            i += 1
+        elif args[i] == "--quiet-page":
+            # Implies --no-window-border; recorded so one-shots refuse
+            # page-observable commands (quiet.py). There is no way to allow
+            # page script on a quiet-page instance.
+            quiet_page = True
             window_border = False
             i += 1
         elif args[i] == "--port" and i + 1 < len(args):
@@ -443,8 +466,10 @@ async def _run_launch(args: list[str]) -> None:
             owner=owner,
             audio=audio,
             mic=mic,
+            quiet_page=quiet_page,
+            **({"workspace": workspace} if workspace is not None else {}),
         )
-    except (BrowserNotFoundError, RuntimeError, TimeoutError) as exc:  # incl. VirtualDisplayError
+    except (BrowserNotFoundError, RuntimeError, TimeoutError) as exc:  # incl. VirtualDisplayError, WorkspaceError
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -462,8 +487,16 @@ async def _run_launch(args: list[str]) -> None:
         print(f"  Display: {where}")
         print(f"  Audio:   {describe_audio(audio, mic)}")
         print(f"  Owner:   {describe(owner) + ' (stopped when it exits)' if owner else 'none -- runs until stopped'}")
+        if quiet_page:
+            print("  Quiet:   page untouched (no border/title/script); page script refused")
+        if getattr(result, "placement", None) is not None:
+            p = result.placement
+            print(f"  Workspace: {p['workspace']} (asked {p['requested']})"
+                  + ("; moved after it was shown (may have flashed)" if p["flash"] else "; placed before shown")
+                  + ("" if p["focus_unchanged"] else "; FOCUS CHANGED")
+                  + ("" if p["pointer_unchanged"] else "; POINTER MOVED"))
     else:
-        print(json.dumps({
+        report = {
             "name": result.name,
             "port": result.port,
             "pid": result.pid,
@@ -475,7 +508,12 @@ async def _run_launch(args: list[str]) -> None:
                 k: v for k, v in owner.items() if k in ("kind", "pid", "session")
             },
             "audio": {"output": audio, "mic": mic},
-        }))
+        }
+        if quiet_page:
+            report["quiet_page"] = True
+        if getattr(result, "placement", None) is not None:
+            report["placement"] = result.placement
+        print(json.dumps(report))
 
 
 def _run_status(args: list[str]) -> None:
@@ -713,7 +751,10 @@ def _run_stop(args: list[str], target_spec: str | None, target_by: str | None) -
         async def _resolve():
             browser_ws = get_ws_url(port=info.port, target_type="browser")
             async with CDPClient(ws_url=browser_ws) as cdp:
-                return await resolve_page_target(cdp, target_spec, target_by)
+                # The quiet keyword only for a quiet-page instance: a default
+                # instance resolves exactly as before.
+                quiet = {"quiet": instance_name} if info.quiet_page else {}
+                return await resolve_page_target(cdp, target_spec, target_by, **quiet)
 
         import asyncio
         try:
@@ -1352,6 +1393,7 @@ async def _run_cdp_one_shot(
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         port = info.port
+        quiet_name = resolved if info.quiet_page else None
     else:
         # Default instance resolution: auto-select single live instance
         from .registry import enumerate_instances
@@ -1365,6 +1407,7 @@ async def _run_cdp_one_shot(
             print(f"Error: multiple instances running. Specify one: {names}", file=sys.stderr)
             sys.exit(1)
         port = live[0].port
+        quiet_name = live[0].name if live[0].quiet_page else None
 
     # Parse params
     params = None
@@ -1376,6 +1419,19 @@ async def _run_cdp_one_shot(
             sys.exit(1)
         if not isinstance(params, dict):
             print("Error: parameters must be a JSON object", file=sys.stderr)
+            sys.exit(1)
+
+    # A --quiet-page instance: refuse what a page could notice, before any
+    # connection is made (quiet.py).
+    if quiet_name is not None:
+        from .attach import _uses_numbers
+        from .quiet import QuietPageRefusal, check, tab_number_refusal
+        try:
+            check(method, quiet_name, params)
+            if target_spec is not None and _uses_numbers(target_spec, target_by):
+                raise QuietPageRefusal(tab_number_refusal(quiet_name))
+        except QuietPageRefusal as exc:
+            print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
 
     # Connect to browser-level WebSocket
@@ -1391,7 +1447,8 @@ async def _run_cdp_one_shot(
             from .attach import resolve_page_target
             from .errors import NoPageError
             try:
-                target_id = await resolve_page_target(cdp, target_spec, target_by)
+                quiet = {"quiet": quiet_name} if quiet_name else {}
+                target_id = await resolve_page_target(cdp, target_spec, target_by, **quiet)
             except NoPageError:
                 print("Error: no page targets in browser", file=sys.stderr)
                 sys.exit(1)
@@ -1430,6 +1487,20 @@ async def _run_cdp_one_shot(
         sys.exit(1)
 
 
+# A CDP method: a capitalised domain, a dot, a lowercase-first identifier.
+_CDP_METHOD = re.compile(r"^[A-Z][A-Za-z0-9]*\.[a-z][A-Za-z0-9]*$")
+
+
+def _looks_like_method(arg: str) -> bool:
+    """Whether an argument reads as a CDP Domain.method (PascalCase domain, one dot)."""
+    return (
+        "." in arg
+        and arg.count(".") == 1
+        and arg.split(".")[0].isidentifier()
+        and arg.split(".")[0][:1].isupper()
+    )
+
+
 def main() -> None:
     """CLI entry point."""
     # Phase 0: Extract the target-selection flags before routing
@@ -1447,8 +1518,19 @@ def main() -> None:
     command = args[0]
     rest = args[1:]
 
+    # `human` came after instances could already be named "human": for such
+    # an instance, `chrome-agent human Domain.method` stays a one-shot to it,
+    # as it was before the subcommand existed.
+    shadowed_instance = False
+    if command == "human" and rest and _CDP_METHOD.match(rest[0]):
+        from .registry import enumerate_instances
+        names = {i.name for i in enumerate_instances(probe_ports=False)}
+        # Only when "human" is an instance and the next argument is a CDP
+        # method, not itself an instance (instance names may contain dots).
+        shadowed_instance = "human" in names and rest[0] not in names
+
     # Route operational commands first
-    if command in OPERATIONAL_COMMANDS:
+    if command in OPERATIONAL_COMMANDS and not shadowed_instance:
         if command == "launch":
             asyncio.run(_run_launch(args=rest))
         elif command == "status":
@@ -1475,6 +1557,9 @@ def main() -> None:
             _run_keep(args=rest)
         elif command == "move":
             _run_move(args=rest)
+        elif command == "human":
+            from .human.cli import run_human
+            run_human(args=rest, target_spec=target_spec, target_by=target_by)
         return
 
     # Disambiguate "instance name" vs "bare Domain.method":
@@ -1490,12 +1575,7 @@ def main() -> None:
 
     known_instances = {i.name for i in enumerate_instances()}
     is_known_instance = command in known_instances or is_pattern(command)
-    looks_like_method = (
-        "." in command
-        and command.count(".") == 1
-        and command.split(".")[0].isidentifier()
-        and command.split(".")[0][:1].isupper()
-    )
+    looks_like_method = _looks_like_method(command)
 
     if not is_known_instance and looks_like_method:
         method = command

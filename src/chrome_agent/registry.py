@@ -50,8 +50,13 @@ class InstanceInfo:
     # The agent session the browser belongs to (see owner.py), or None for
     # one that runs until stopped.
     owner: dict | None = None
-    # The X display a just-launched headed browser was put on (launch only).
+    # The X display a headed browser was put on (recorded at launch; None for
+    # headless, and for entries written before it was recorded).
     display: str | None = None
+    # Launched with --quiet-page: nothing page-observable is done to it.
+    quiet_page: bool = False
+    # Set by a launch with --workspace (not stored): where the window went (workspace.py).
+    placement: dict | None = None
 
 
 class InstanceNotFoundError(Exception):
@@ -497,6 +502,8 @@ def register(
     name_override: str | None = None,
     launch: dict | None = None,
     owner: dict | None = None,
+    display: str | None = None,
+    quiet_page: bool = False,
 ) -> InstanceInfo:
     """Register a new browser instance in the registry.
 
@@ -512,6 +519,7 @@ def register(
             registry, working_dir=working_dir, pid=pid, browser_version=browser_version,
             user_data_dir=user_data_dir, port_override=port_override, pid_start=pid_start,
             name_override=name_override, launch=launch, owner=owner,
+            display=display, quiet_page=quiet_page,
         )
 
 
@@ -519,6 +527,7 @@ def _register_into(
     registry: dict, *, working_dir: str, pid: int, browser_version: str,
     user_data_dir: str, port_override: int | None, pid_start: str | None,
     name_override: str | None, launch: dict | None, owner: dict | None,
+    display: str | None = None, quiet_page: bool = False,
 ) -> InstanceInfo:
     if port_override is not None:
         port = port_override
@@ -544,6 +553,10 @@ def _register_into(
         registry[instance_name]["launch"] = launch
     if owner is not None:
         registry[instance_name]["owner"] = owner
+    if display:
+        registry[instance_name]["display"] = display
+    if quiet_page:
+        registry[instance_name]["quiet_page"] = True
 
     logger.info("Registered instance %s on port %d (pid %d)", instance_name, port, pid)
 
@@ -555,6 +568,8 @@ def _register_into(
         user_data_dir=user_data_dir,
         pid_start=pid_start,
         owner=owner,
+        display=display,
+        quiet_page=quiet_page,
     )
 
 
@@ -593,6 +608,8 @@ def lookup(
         alive=alive,
         pid_start=entry.get("pid_start"),
         owner=entry.get("owner"),
+        display=entry.get("display"),
+        quiet_page=bool(entry.get("quiet_page")),
     )
 
 
@@ -623,6 +640,8 @@ def enumerate_instances(
             alive=alive,
             pid_start=entry.get("pid_start"),
             owner=entry.get("owner"),
+            display=entry.get("display"),
+            quiet_page=bool(entry.get("quiet_page")),
         ))
     return results
 
