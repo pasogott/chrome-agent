@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from . import desktop as desktops
+from .state_dir import STATE_DIR, port_is_ours
 from .snapcrypto import (
     DecryptingReader,
     EncryptingWriter,
@@ -909,7 +910,7 @@ def save_instance(
             registry = _load_registry(REGISTRY_PATH)
             if registry.pop(plan.name, None) is not None:
                 _save_registry(registry, REGISTRY_PATH)
-        if plan.registered_dir.startswith("/tmp/chrome-agent/"):
+        if plan.registered_dir.startswith(STATE_DIR + "/"):
             shutil.rmtree(plan.registered_dir, ignore_errors=True)
 
     return Version(name=name, stamp=stamp, path=final, info=info)
@@ -1147,7 +1148,7 @@ def check_restorable(
 
     ``instance_name`` is the name it will run under, when not the saved one.
     """
-    from .registry import InstanceNotFoundError, _port_is_listening, lookup
+    from .registry import InstanceNotFoundError, lookup, port_is_taken
 
     instance = instance_name or state["instance"]
     try:
@@ -1155,10 +1156,15 @@ def check_restorable(
             return f"{instance} is already running (stop it first, or it was already restored)"
     except InstanceNotFoundError:
         pass
-    if not any_port and _port_is_listening(state["port"]):
+    if not any_port and port_is_taken(state["port"]):
         return (
             f"port {state['port']} is in use by another process "
             f"(pass --any-port to restore {instance} on a different port)"
+        )
+    if not any_port and not port_is_ours(state["port"]):
+        return (
+            f"port {state['port']} is outside this account's browser ports "
+            f"(pass --any-port to restore {instance} on one of them)"
         )
     virtual = state["launch"].get("virtual_display")
     if (virtual and not virtual.get("managed") and not start_display
@@ -1206,7 +1212,7 @@ def restore_version(
     restored session runs until stopped, as it always has.
     """
     from .launcher import _SESSION_ROOT, launch_browser
-    from .registry import _port_is_listening
+    from .registry import port_is_taken
 
     key = key or get_key(create=False)
     state = read_state(version, key)
@@ -1236,9 +1242,9 @@ def restore_version(
             )
         warnings.append(f"started virtual display {virtual['display']}")
     port = state["port"]
-    if _port_is_listening(port):
+    if port_is_taken(port) or not port_is_ours(port):
         port = None  # --any-port: allocate a fresh one
-        warnings.append(f"port {state['port']} was in use; restored on a new port")
+        warnings.append(f"port {state['port']} was not available; restored on a new port")
 
     from .launcher import find_chrome_binary
     installed = _installed_chrome_version(find_chrome_binary())

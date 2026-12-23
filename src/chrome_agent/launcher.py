@@ -17,11 +17,12 @@ import tempfile
 from .connection import check_cdp_port
 from .registry import REGISTRY_PATH, InstanceInfo, allocate_port, register, cleanup
 from .registry import _load_registry, _resolve_path
+from .state_dir import STATE_DIR
 from .utils import process_is_ours, process_is_running, process_start_time
 
 logger = logging.getLogger(__name__)
 
-_SESSION_ROOT = "/tmp/chrome-agent"
+_SESSION_ROOT = STATE_DIR
 
 # Seconds a launch waits for another launch to get its browser up before going
 # ahead without the lock (a launch holds it for at most its 30 s start timeout).
@@ -373,6 +374,19 @@ async def launch_browser(
         logger.info("Launched Chrome PID %d on port %d", process.pid, port)
 
         # Phase 5: Wait for CDP port to be ready
+        from .registry import port_listener_is_foreign, port_listener_profile
+
+        def refuse_another_browser() -> None:
+            holder = port_listener_profile(port)
+            if (holder is not None and holder != session_dir) or port_listener_is_foreign(port):
+                process.kill()
+                if profile_dir is None:
+                    shutil.rmtree(session_dir, ignore_errors=True)
+                raise RuntimeError(
+                    f"Port {port} is served by a different browser ({holder or 'unknown profile'}); "
+                    f"this launch's Chrome could not take it. Launch again without --port, or pick a free port."
+                )
+
         deadline = asyncio.get_event_loop().time() + 30.0
         status = None
         while asyncio.get_event_loop().time() < deadline:
@@ -383,28 +397,28 @@ async def launch_browser(
                     f"Chrome exited immediately with code {process.returncode}. "
                     f"stderr: {stderr_output[:500]}"
                 )
+            # The port may be served by another browser (a port given with
+            # --port, or a launch by an older chrome-agent without the lock).
+            # Looked at before connecting, as that browser is not ours to
+            # touch, and again after, as the port answering is not proof it is
+            # OUR Chrome answering: never register another browser's port.
+            refuse_another_browser()
             status = check_cdp_port(port=port)
             if status.listening:
+                refuse_another_browser()
                 break
             await asyncio.sleep(0.2)
         else:
             # Timeout -- kill the process and fail
+            from .registry import port_is_taken
+            served = port_is_taken(port)
             process.kill()
+            if served:
+                raise TimeoutError(
+                    f"Port {port} is in use, but this account cannot connect to it. If a firewall gives "
+                    f"each account its own ports, name this account's in ~/.config/chrome-agent/ports"
+                )
             raise TimeoutError("Browser did not start within 30 seconds")
-
-        # The port answering is not proof it is OUR Chrome answering (a port
-        # given with --port, or a launch by an older chrome-agent without the
-        # lock). Refuse to register another browser's port as ours.
-        from .registry import port_listener_profile
-        holder = port_listener_profile(port)
-        if holder is not None and holder != session_dir:
-            process.kill()
-            if profile_dir is None:
-                shutil.rmtree(session_dir, ignore_errors=True)
-            raise RuntimeError(
-                f"Port {port} is served by a different browser ({holder or 'unknown profile'}); "
-                f"this launch's Chrome could not take it. Launch again without --port, or pick a free port."
-            )
     except BaseException:
         if guard is not None:
             guard.abandon()
