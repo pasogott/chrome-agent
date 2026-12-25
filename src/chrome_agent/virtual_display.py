@@ -32,11 +32,15 @@ which is how ``status``, ``save`` and ``cleanup`` recognize one, and how
 ``cleanup`` re-arms a keeper that was killed.
 """
 
+import contextlib
 import fcntl
 import json
 import os
+import secrets
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -131,6 +135,41 @@ def is_managed(display: str | None) -> bool:
     return bool(record) and _server_alive(record)
 
 
+def closed_to_others(argv: list[str]) -> bool:
+    """Whether a server chrome-agent started with ARGV admits only its own account (since 21 Dec 2026)."""
+    return "-auth" in argv
+
+
+def is_open_to_others(display: str | None) -> bool:
+    """A display chrome-agent manages that an older version started: every account of the computer can enter it."""
+    record = _read_record(display) if display else None
+    return bool(record) and _server_alive(record) and not closed_to_others(record.get("argv", []))
+
+
+def ours_by_command(argv: list[str]) -> bool:
+    """Whether ARGV is a command of ``start_and_keep``. Its key file is gone once that server ended, and a server started
+    without the file would admit everybody: it is never started again from its command line."""
+    if len(argv) != 10:
+        return False
+    display, size, key = argv[1], argv[4], argv[8]
+    return argv[1:] == _options(display, size, key) and os.path.basename(key) == f"{_number(display)}.key"
+
+
+def _options(display: str, size: str, key: str) -> list[str]:
+    return [display, "-screen", "0", size, "-nolisten", "tcp", "-auth", key,
+            "-noreset"]  # else it forgets who may enter each time its last window closes
+
+
+def _enters_without_key(display: str) -> bool | None:
+    """Whether the server lets this process in when it shows no key: the X greeting, and nothing after it. None: no answer."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        s.connect(f"/tmp/.X11-unix/X{_number(display)}")
+        s.sendall(struct.pack("@BxHHHHxx", 0x6C if sys.byteorder == "little" else 0x42, 11, 0, 0, 0))
+        answer = s.recv(8)[:1]
+        return answer == b"\x01" if answer else None
+
+
 def claim(display: str) -> None:
     """Tell the keeper a browser is about to start on ``display``."""
     path = _claim_path(display)
@@ -146,6 +185,8 @@ def _keeper_pids(display: str) -> list[int]:
         if not entry.isdigit():
             continue
         try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue  # another account's, or a container's with the same number
             with open(f"/proc/{entry}/cmdline", "rb") as f:
                 argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
         except OSError:
@@ -217,9 +258,11 @@ def acquire_display() -> str:
 
     with open(os.path.join(_state_dir(), ".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        for display in sorted(managed_displays(), key=lambda d: int(_number(d))):
-            if not managed_displays()[display].get("ready", True):
+        for display, record in sorted(managed_displays().items(), key=lambda found: int(_number(found[0]))):
+            if not record.get("ready", True):
                 continue  # still starting, or its launch died meanwhile: its keeper sees to it; never handed out unanswered
+            if not closed_to_others(record.get("argv", [])):
+                continue  # started before screens were closed: every account can enter it; it ends with its last browser
             claim(display)
             if not _keeper_pids(display):
                 _spawn_keeper(display)
@@ -266,6 +309,7 @@ def _claimed_recently(display: str) -> bool:
 
 def _forget(display: str) -> None:
     for path in (_record_path(display), _claim_path(display),
+                 os.path.join(STATE_DIR, f"{_number(display)}.key"),
                  os.path.join(STATE_DIR, f"{_number(display)}.log")):
         try:
             os.remove(path)
@@ -307,6 +351,7 @@ def _drop(display: str, mine: dict, log: bool) -> None:
         if not _own(_read_record(display), mine) and _read_record(display) is not None:
             return
         for path in (_record_path(display), _claim_path(display),
+                     os.path.join(STATE_DIR, f"{_number(display)}.key"),
                      *([os.path.join(STATE_DIR, f"{_number(display)}.log")] if log else [])):
             try:
                 os.remove(path)
@@ -314,11 +359,55 @@ def _drop(display: str, mine: dict, log: bool) -> None:
                 pass
 
 
+def write_key(path: str, display: str) -> None:
+    """An X authority file with a key nobody else knows. A server started with one admits nobody without it; without one
+    it admits every account of the computer, which then sees and operates the browsers on it (21 Dec 2026)."""
+    parts = [socket.gethostname().encode(), _number(display).encode(), b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16)]
+    entry = struct.pack(">H", 256) + b"".join(struct.pack(">H", len(p)) + p for p in parts)  # 256: this computer
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(entry)
+
+
+def admit_own_account(display: str, key: str) -> bool:
+    """Let this account's programs onto DISPLAY without the key, so that Chrome and every other client starts as
+    before. The server learns a caller's account from the kernel. False: it is not ready yet, it took no notice of the
+    key (it would let everybody in), or it did not take the rule. Both are asked of the server, not concluded."""
+    from Xlib import X
+    from Xlib.display import Display
+
+    before = os.environ.get("XAUTHORITY")
+    os.environ["XAUTHORITY"] = key
+    try:
+        if _enters_without_key(display):
+            return False
+        server = Display(display)
+        try:
+            server.change_hosts(X.HostInsert, X.FamilyServerInterpreted, list(f"localuser\0#{os.getuid()}".encode()))
+            server.sync()
+        finally:
+            server.close()
+    except Exception:  # noqa: BLE001 - the caller tries again until its deadline
+        return False
+    finally:
+        if before is None:
+            os.environ.pop("XAUTHORITY", None)
+        else:
+            os.environ["XAUTHORITY"] = before
+    try:
+        return _enters_without_key(display)
+    except OSError:
+        return False
+
+
 def start_and_keep(display: str) -> None:
     """The keeper of a new display: start its Xvfb, record it (pending, then ready once it answers), keep it."""
     from .desktop import display_running
 
-    argv = [shutil.which("Xvfb") or "Xvfb", display, "-screen", "0", SCREEN, "-nolisten", "tcp"]
+    key = os.path.join(_state_dir(), f"{_number(display)}.key")
+    write_key(key, display)
+    argv = [shutil.which("Xvfb") or "Xvfb", *_options(display, SCREEN, key)]
     log = open(os.path.join(_state_dir(), f"{_number(display)}.log"), "w")
     try:
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -329,7 +418,7 @@ def start_and_keep(display: str) -> None:
     _write_record(display, mine)
     deadline = time.monotonic() + START_TIMEOUT
     while time.monotonic() < deadline and process.poll() is None:
-        if display_running(display):
+        if display_running(display) and admit_own_account(display, key):
             _write_record(display, dict(mine, ready=True))
             break
         time.sleep(0.05)

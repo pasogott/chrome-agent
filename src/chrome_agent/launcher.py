@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 from .connection import check_cdp_port
-from .registry import REGISTRY_PATH, InstanceInfo, allocate_port, register, cleanup
+from .registry import _profile_in_use, REGISTRY_PATH, InstanceInfo, allocate_port, register, cleanup
 from .registry import _load_registry, _resolve_path
 from .state_dir import STATE_DIR
 from .utils import process_is_ours, process_is_running, process_start_time
@@ -114,6 +114,39 @@ def _platform_candidates() -> list[str]:
 OFFSCREEN_ARGS = ("--disable-backgrounding-occluded-windows",)
 
 
+# An HTTP proxy carries no UDP, so WebRTC goes round it: straight from this
+# computer to whatever STUN or TURN server a page names, showing the page the
+# address the proxy was meant to hide. With this policy WebRTC may use the
+# proxy only. Chrome still opens localhost and link-local (169.254.x.x)
+# addresses without the proxy: those never leave the local network.
+PROXIED_ARGS = ("--webrtc-ip-handling-policy=disable_non_proxied_udp",)
+PROXY_SWITCHES = ("proxy-server", "proxy-pac-url", "proxy-auto-detect")
+
+
+# On a virtual display Chrome gives pages no WebGL. Some sites refuse such a browser: measured
+# 2026-12-23 on a full-page Cloudflare check, where four addresses that refused it let the same
+# browser in once it had WebGL. Off by default, because Chromium calls software WebGL (SwiftShader)
+# a high security risk, not meant for untrusted pages (its docs/gpu/swiftshader.md). "card" draws
+# with the graphics card through Vulkan and overrides Chrome's list of blocked drivers.
+WEBGL_ARGS = {
+    "software": ("--enable-unsafe-swiftshader",),
+    "card": ("--ignore-gpu-blocklist", "--use-angle=vulkan"),
+}
+
+
+def names_a_proxy(chrome_args: list[str] | None) -> bool:
+    """Whether Chrome would take a proxy from these arguments. Read as Chrome reads them: outer
+    whitespace trimmed, one dash or two, and nothing after a bare ``--`` is a switch."""
+    for arg in chrome_args or []:
+        arg = arg.strip()
+        if arg == "--":
+            return False
+        name = arg.partition("=")[0]
+        if name.startswith("-") and name.removeprefix("-").removeprefix("-") in PROXY_SWITCHES:
+            return True
+    return False
+
+
 def offscreen_display(display: str | None) -> bool:
     """Whether ``display`` is a virtual X server (an Xvfb), off the user's screen."""
     if not display or not sys.platform.startswith("linux"):
@@ -131,6 +164,7 @@ async def launch_browser(
     registry_path: str | None = None,
     extra_args: list[str] | None = None,
     window_border: bool = True,
+    webgl: str | None = None,
     profile_dir: str | None = None,
     instance_name: str | None = None,
     desktop: int | None = None,
@@ -158,6 +192,9 @@ async def launch_browser(
     derived from the working directory), ``desktop`` is the virtual desktop to
     place the window on (instead of the launching terminal's), and
     ``env_overrides`` restores environment such as a fingerprint's TZ.
+
+    ``webgl`` ("software" or "card") gives pages WebGL on a virtual display;
+    None, the default, leaves Chrome as it is (see WEBGL_ARGS).
 
     ``display`` places a headed browser: "virtual" puts it on a virtual X
     display chrome-agent manages (see virtual_display.py), "desktop" or None
@@ -332,6 +369,17 @@ async def launch_browser(
             # desktop Chrome on Linux already behaves. Not recorded in the
             # launch record: a move to the desktop must not inherit it.
             insert_chrome_args(args, OFFSCREEN_ARGS)
+
+        if webgl:
+            # Not recorded: a saved session, which may be signed in to an
+            # account, must come back without it.
+            insert_chrome_args(args, WEBGL_ARGS[webgl])
+
+        if names_a_proxy(extra_args):
+            # Not recorded: a restore passes the proxy flag again, and so gets
+            # this again. A caller's own policy comes later in the arguments,
+            # and Chrome takes the last one.
+            insert_chrome_args(args, PROXIED_ARGS)
 
         # Sound (see audio.py): chosen per launch and not recorded in the launch
         # record, so a restore or move is silent unless it opts in again. Its
@@ -593,6 +641,10 @@ def cleanup_sessions(
             if entry == "registry.json" or entry.endswith(".tmp"):
                 continue
             if session_dir in tracked_dirs:
+                continue
+            # The lock file can be missing under a running browser (one whose
+            # directory was deleted once and made again): ask the processes too.
+            if _profile_in_use(session_dir) is not None:
                 continue
 
             lock_file = os.path.join(session_dir, "SingletonLock")

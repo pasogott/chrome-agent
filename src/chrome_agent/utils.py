@@ -24,6 +24,33 @@ def process_is_running(pid: int) -> bool:
         return True
 
 
+def runs_beside_us(pid: int | str) -> bool:
+    """Whether a process found in /proc is this account's and on this network. A browser of another account or in a
+    container is listed there too, and may name the same port."""
+    try:
+        return (os.stat(f"/proc/{pid}").st_uid == os.getuid()
+                and os.readlink(f"/proc/{pid}/ns/net") == os.readlink("/proc/self/ns/net"))
+    except OSError:
+        return False
+
+
+def on_another_network(pid: int | str) -> bool | None:
+    """Whether a process found in /proc has a network of its own, as in a container: it cannot listen on a port of ours.
+    None for another account's process, where that may not be read. One of this account that hides it counts as beside us: a browser
+    that may be ours is kept. One that has just ended listens on nothing either."""
+    try:
+        return os.readlink(f"/proc/{pid}/ns/net") != os.readlink("/proc/self/ns/net")
+    except PermissionError:
+        try:  # not the owner of /proc/PID: for a process that hides itself that is root
+            with open(f"/proc/{pid}/status") as f:
+                uids = next(line for line in f if line.startswith("Uid:")).split()[1:]
+        except (OSError, StopIteration):
+            return None
+        return False if str(os.getuid()) in uids else None
+    except OSError:
+        return True
+
+
 def process_is_ours(pid: int, expected_start: str | None = None) -> bool:
     """Whether ``pid`` is a live process belonging to this user -- and, when
     an ``expected_start`` token is given, the same process originally

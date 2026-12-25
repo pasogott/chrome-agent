@@ -54,6 +54,7 @@ from .snapcrypto import (
     encrypt_bytes,
     get_key,
 )
+from .utils import runs_beside_us
 
 FORMAT = 1
 _STAMP_RE = re.compile(r"^\d{8}T\d{6}Z(-\d+)?$")
@@ -192,7 +193,17 @@ def resolve_refs(ref: str) -> list[Version]:
 def read_state(version: Version, key: bytes | None = None) -> dict:
     key = key or get_key(create=False)
     with open(os.path.join(version.path, "state.enc"), "rb") as f:
-        return json.loads(decrypt_bytes(f.read(), key))
+        state = json.loads(decrypt_bytes(f.read(), key))
+    virtual = (state.get("launch") or {}).get("virtual_display")
+    if virtual:
+        try:
+            from .virtual_display import ours_by_command
+        except ImportError:  # Windows: no such display can come back there, only another one be asked for
+            return state
+        if ours_by_command(virtual.get("server") or []):
+            # Saved from another state directory than the one that keeps the display, so it was not known as managed.
+            virtual["managed"] = True
+    return state
 
 
 def remove_version(version: Version) -> None:
@@ -299,14 +310,16 @@ def _chrome_tokens(pid: int | str) -> list[str]:
     return " ".join(_read_argv(pid)).split()
 
 
-def _chrome_main_pid(port: int) -> int | None:
-    """The browser process (not a renderer/helper) serving CDP ``port``."""
+def _chrome_main_pid(port: int, profile_dir: str | None = None) -> int | None:
+    """The browser process (not a renderer/helper) that names CDP ``port``, and ``profile_dir`` if given."""
     needle = f"--remote-debugging-port={port}"
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         tokens = _chrome_tokens(entry)
-        if needle in tokens and not any(t.startswith("--type=") for t in tokens):
+        if profile_dir and f"--user-data-dir={profile_dir}" not in tokens:
+            continue
+        if needle in tokens and not any(t.startswith("--type=") for t in tokens) and runs_beside_us(entry):
             return int(entry)
     return None
 
@@ -328,7 +341,7 @@ def _supervisor_pids(name: str) -> list[tuple[int, list[str]]]:
         if not entry.isdigit():
             continue
         argv = _read_argv(entry)
-        if "chrome_agent.supervisor" in argv:
+        if "chrome_agent.supervisor" in argv and runs_beside_us(entry):
             i = argv.index("chrome_agent.supervisor")
             if len(argv) > i + 2 and argv[i + 2] == name:
                 found.append((int(entry), argv))
@@ -711,15 +724,17 @@ class SavePlan:
 
 
 def plan_save(instance_name: str) -> SavePlan:
-    from .registry import REGISTRY_PATH, _load_registry, lookup
+    from .registry import REGISTRY_PATH, _load_registry, _port_serves, lookup
     from .utils import process_is_ours
 
     info = lookup(instance_name=instance_name)
     if not info.alive:
         raise SnapshotError(f"{instance_name} is not running; only a live browser can be saved")
+    if not _port_serves(info.port, info.user_data_dir):
+        raise SnapshotError(f"{instance_name} cannot be saved: another browser answers on its port {info.port}")
     entry = _load_registry(REGISTRY_PATH)[instance_name]
     pid = info.pid if process_is_ours(pid=info.pid, expected_start=info.pid_start) else None
-    main_pid = _chrome_main_pid(info.port) or pid
+    main_pid = _chrome_main_pid(info.port, info.user_data_dir) or pid
     tokens = _chrome_tokens(main_pid) if main_pid else []
     working_dir = entry.get("working_dir")
     if not working_dir and main_pid:
@@ -766,7 +781,10 @@ def _stop_for_save(plan: SavePlan) -> None:
     process on the profile to exit so its files are complete on disk.
     """
     from .cdp_client import CDPClient, get_ws_url
+    from .registry import _port_serves
 
+    if not _port_serves(plan.port, plan.registered_dir):  # looked at again: reading the tabs takes a while
+        raise SnapshotError(f"{plan.name} was not stopped: another browser answers on its port {plan.port}")
     for pid, _ in _supervisor_pids(plan.name):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -816,7 +834,7 @@ def save_instance(
 ) -> Version:
     """Save one instance as a new version; with ``replace``, drop that version
     once the new one is written."""
-    from .registry import REGISTRY_PATH, _load_registry, _registry_lock, _save_registry
+    from .registry import REGISTRY_PATH, _load_registry, _registry_lock, _same_browser, _save_registry
 
     key = get_key(create=True)
     live = asyncio.run(_capture_live(plan.port, plan.name, quiet=bool(plan.launch.get("quiet_page"))))
@@ -908,7 +926,8 @@ def save_instance(
         # the profile is safely in the snapshot.
         with _registry_lock(REGISTRY_PATH):
             registry = _load_registry(REGISTRY_PATH)
-            if registry.pop(plan.name, None) is not None:
+            if _same_browser(registry.get(plan.name), plan.entry):
+                del registry[plan.name]
                 _save_registry(registry, REGISTRY_PATH)
         if plan.registered_dir.startswith(STATE_DIR + "/"):
             shutil.rmtree(plan.registered_dir, ignore_errors=True)
@@ -922,7 +941,7 @@ def save_instance(
 
 def _process_running(argv: list[str]) -> bool:
     for entry in os.listdir("/proc"):
-        if entry.isdigit() and _read_argv(entry) == argv:
+        if entry.isdigit() and _read_argv(entry) == argv and runs_beside_us(entry):
             return True
     return False
 
@@ -935,7 +954,7 @@ def _attach_running(attach_argv: list[str]) -> bool:
             continue
         argv = _read_argv(entry)
         i = _is_attach_argv(argv)
-        if i is not None and argv[i:] == attach_argv:
+        if i is not None and argv[i:] == attach_argv and runs_beside_us(entry):
             return True
     return False
 

@@ -9,9 +9,12 @@ temporary directory, so a run never reuses or removes a real managed display.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -127,6 +130,10 @@ def test_virtual_launch_is_off_the_desktop_reused_and_removed(tmp_path, display_
         while display_running(display) and time.monotonic() < deadline:
             time.sleep(0.2)
         assert not display_running(display), "the display must go with its last browser"
+        # Its keeper removes the record after the server has ended: up to 5 s later (stop_display).
+        deadline = time.monotonic() + 8
+        while os.path.exists(vd._record_path(display)) and time.monotonic() < deadline:
+            time.sleep(0.1)
         assert vd.managed_displays() == {}
         assert not os.path.exists(vd._record_path(display))
     finally:
@@ -543,3 +550,310 @@ def test_a_start_that_fails_keeps_its_log_and_leaves_no_record(display_dir, monk
     monkeypatch.setattr(vd.shutil, "which", lambda name: "/bin/false" if name == "Xvfb" else shutil.which(name))
     vd.start_and_keep(":152")
     assert vd._read_record(":152") is None and os.path.exists(os.path.join(str(display_dir), "152.log"))
+
+
+# ---- 21 Dec 2026: a screen started without a key let every account of the computer see and operate the browsers on it ----
+
+def _greeting(display: str) -> str:
+    """What the X server answers a caller who shows no key."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(5)
+        s.connect(f"/tmp/.X11-unix/X{vd._number(display)}")
+        s.sendall(struct.pack("<BxHHHHxx", 0x6C, 11, 0, 0, 0))
+        return "in" if s.recv(8)[:1] == b"\x01" else "refused"
+
+
+def _who_may_enter(display: str) -> tuple:
+    from Xlib.display import Display
+    server = Display(display)
+    try:
+        answer = server.list_hosts()
+        return bool(answer.mode), [(h.family, bytes(h.name)) for h in answer.hosts]
+    finally:
+        server.close()
+
+
+def test_a_new_screen_admits_its_own_account_and_nobody_else(display_dir):
+    display = vd.acquire_display()
+    only_me = (True, [(5, f"localuser\0#{os.getuid()}".encode())])
+    for _ in range(3):  # each look is a last visitor leaving: a server that resets then forgets the rule
+        assert _who_may_enter(display) == only_me
+        time.sleep(0.3)
+    assert _greeting(display) == "in"
+    key = os.path.join(str(display_dir), f"{vd._number(display)}.key")
+    assert os.stat(key).st_mode & 0o777 == 0o600
+    vd.stop_display(display)
+    assert not os.path.exists(key)
+
+
+def test_without_the_rule_the_key_alone_keeps_everyone_out(display_dir, monkeypatch):
+    """So another account, whom the rule does not name, is refused; and a screen that cannot be set is not handed out."""
+    seen = []
+    monkeypatch.setattr(vd, "START_TIMEOUT", 1.0)
+    monkeypatch.setattr(vd, "admit_own_account", lambda display, key: seen.append(_greeting(display)))
+    vd.start_and_keep(":153")
+    assert seen and set(seen) == {"refused"}
+    assert vd._read_record(":153") is None and not display_running(":153")
+
+
+def test_an_open_screen_of_an_older_version_is_not_handed_out(display_dir, monkeypatch):
+    p, rec = _sleeper()
+    try:
+        vd._write_record(":151", rec)
+        monkeypatch.setattr(vd, "_server_alive", lambda r: True)
+        monkeypatch.setattr(vd, "_start", lambda n: None)
+        with pytest.raises(vd.VirtualDisplayError):
+            vd.acquire_display()
+    finally:
+        os.remove(vd._record_path(":151"))
+        p.kill(); p.wait()
+
+
+# ---- review of ca97559 ----
+
+def test_an_agent_on_an_open_screen_of_an_older_version_gets_a_new_one(display_dir, monkeypatch):
+    from chrome_agent import cli, desktop, owner
+
+    p, rec = _sleeper()
+    monkeypatch.setattr(owner, "is_agent_session", lambda: True)
+    monkeypatch.setattr(desktop, "virtual_display_server", lambda display: ["Xvfb", display])
+    monkeypatch.delenv("CHROME_AGENT_DISPLAY", raising=False)
+    monkeypatch.setenv("DISPLAY", ":151")
+    try:
+        os.makedirs(display_dir, exist_ok=True)
+        assert cli._default_display() == "desktop"  # a screen the agent brought itself: kept
+        vd._write_record(":151", rec)
+        assert cli._default_display() == "virtual" and cli._restore_display() == "virtual"
+        vd._write_record(":151", dict(rec, argv=["Xvfb", ":151", "-auth", "k"]))
+        assert cli._default_display() == "desktop"
+    finally:
+        os.remove(vd._record_path(":151"))
+        p.kill(); p.wait()
+
+
+def test_a_server_that_takes_no_notice_of_the_key_or_the_rule_is_not_handed_out(display_dir, monkeypatch, tmp_path):
+    monkeypatch.setattr(vd, "START_TIMEOUT", 1.0)
+    real = shutil.which("Xvfb")
+    keyless = tmp_path / "Xvfb"  # the key left out: it lets everybody in
+    keyless.write_text(f'#!/bin/bash\na=()\nwhile [ $# -gt 0 ]; do if [ "$1" = -auth ]; then shift 2; else a+=("$1"); shift; fi; done\nexec {real} "${{a[@]}}"\n')
+    keyless.chmod(0o755)
+    asked, enters = [], vd._enters_without_key
+    monkeypatch.setattr(vd, "_enters_without_key", lambda display: asked.append((display, enters(display))) or asked[-1][1])
+    which = shutil.which
+    monkeypatch.setattr(vd.shutil, "which", lambda name: str(keyless) if name == "Xvfb" else which(name))
+    vd.start_and_keep(":154")
+    assert vd._read_record(":154") is None and not display_running(":154")
+    monkeypatch.setattr(vd.shutil, "which", which)
+    from Xlib.display import Display
+    monkeypatch.setattr(Display, "change_hosts", lambda self, *a, **k: None)  # the rule is not taken, and no error is seen
+    vd.start_and_keep(":155")
+    assert vd._read_record(":155") is None and not display_running(":155")
+    assert (":154", True) in asked and (":154", False) not in asked  # it answered, and let everybody in
+    assert (":155", False) in asked and (":155", True) not in asked  # it answered, and kept us out
+
+
+def test_a_screen_that_ends_while_one_is_looked_for_does_not_stop_the_launch(display_dir, monkeypatch):
+    p, rec = _sleeper()
+    try:
+        vd._write_record(":151", dict(rec, argv=["Xvfb", ":151", "-auth", "k"]))
+        looks, all_of_them = [], vd.managed_displays
+        monkeypatch.setattr(vd, "managed_displays", lambda: looks.append(1) or (all_of_them() if len(looks) == 1 else {}))
+        monkeypatch.setattr(vd, "_keeper_pids", lambda display: [1])
+        assert vd.acquire_display() == ":151" and len(looks) == 1
+    finally:
+        vd._forget(":151")
+        p.kill(); p.wait()
+
+
+def test_a_saved_command_of_ours_is_never_started_again(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from chrome_agent import snapshot
+
+    ours = ["/usr/bin/Xvfb", *vd._options(":101", "1x1x24", "/elsewhere/101.key")]
+    theirs = ["/usr/bin/Xvfb", ":95", "-auth", "/home/me/95.key"]
+    key = os.urandom(32)
+    for server, managed in ((ours, True), (theirs, None)):
+        state = {"launch": {"virtual_display": {"display": server[1], "server": server}}}
+        (tmp_path / "state.enc").write_bytes(snapshot.encrypt_bytes(json.dumps(state).encode(), key))
+        got = snapshot.read_state(SimpleNamespace(path=str(tmp_path)), key)
+        assert got["launch"]["virtual_display"].get("managed") is managed
+
+
+def test_a_browser_of_another_account_on_the_same_port_is_not_taken_for_ours(monkeypatch):
+    from chrome_agent import desktop, snapshot
+
+    monkeypatch.setattr(desktop.os, "listdir", lambda path: ["41", "42"])
+    monkeypatch.setattr(desktop, "_read_argv", lambda pid: ["chrome", "--remote-debugging-port=9222"])
+    monkeypatch.setattr(desktop, "runs_beside_us", lambda pid: pid == "42")
+    monkeypatch.setattr(desktop, "process_display", lambda pid: {42: ":7"}.get(pid))
+    monkeypatch.setattr(snapshot, "runs_beside_us", lambda pid: pid == "42")
+    monkeypatch.setattr(snapshot, "_chrome_tokens", lambda pid: ["chrome", "--remote-debugging-port=9222"])
+    assert desktop.browser_placements([9222]) == {9222: {"kind": "desktop", "display": ":7"}}
+    assert snapshot._chrome_main_pid(9222) == 42
+
+
+def test_the_launch_default_and_a_snapshot_need_nothing_of_linux(tmp_path, monkeypatch):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from chrome_agent import cli, snapshot
+
+    monkeypatch.setitem(sys.modules, "chrome_agent.virtual_display", None)  # its import fails, as on Windows
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("CHROME_AGENT_DISPLAY", raising=False)
+    assert cli._default_display() == "desktop"
+    key = os.urandom(32)
+    (tmp_path / "state.enc").write_bytes(snapshot.encrypt_bytes(json.dumps({"launch": {"headless": True}}).encode(), key))
+    assert snapshot.read_state(SimpleNamespace(path=str(tmp_path)), key)["launch"] == {"headless": True}
+
+
+def test_a_browser_in_a_container_with_the_same_port_is_not_taken_for_ours(tmp_path):
+    """A real process of this account on a network of its own, as in a container, and one beside us, both naming one port."""
+    from chrome_agent import desktop, snapshot
+
+    port = 59222
+    stand_in = tmp_path / "browser"  # a script, so that only the stand-in itself names the port
+    stand_in.write_text(f"#!/bin/bash\nexec -a 'chrome --remote-debugging-port={port}' sleep 60\n")
+    stand_in.chmod(0o755)
+    ways = (["unshare", "-Urn"], ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent"])
+    own_network = next((w for w in ways if shutil.which(w[0]) and subprocess.run([*w, "true"], capture_output=True).returncode == 0), None)
+    if own_network is None:
+        pytest.skip("this computer does not let an account make a network of its own")
+
+    def listed():
+        return [e for e in os.listdir("/proc") if e.isdigit()
+                and f"--remote-debugging-port={port}" in " ".join(desktop._read_argv(e)).split()]
+
+    inside = subprocess.Popen([*own_network, str(stand_in)], env={**os.environ, "DISPLAY": ":7"})
+    beside = None
+    try:
+        deadline = time.monotonic() + 10
+        while not listed() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert listed()
+        assert snapshot._chrome_main_pid(port) is None and desktop.browser_placements([port]) == {}
+        beside = subprocess.Popen([str(stand_in)], env={**os.environ, "DISPLAY": ":8"})
+        while str(beside.pid) not in listed() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert snapshot._chrome_main_pid(port) == beside.pid
+        assert desktop.browser_placements([port])[port]["display"] == ":8"
+    finally:
+        for process in filter(None, (inside, beside)):
+            process.kill()
+            process.wait()
+
+
+def test_nothing_that_runs_in_a_container_is_counted_watched_or_ended_as_ours(tmp_path, monkeypatch):
+    """Real processes of this account on a network of their own: a browser on the profile of an entry of ours whose port another
+    browser here now holds, its supervisor and an observer. Only the browser here counts."""
+    import json
+    import shlex
+
+    from chrome_agent import cdp_client, desktop, registry, snapshot, unregistered
+
+    port, profile = 59223, str(tmp_path / "session-old")
+    ways = (["unshare", "-Urn"], ["bwrap", "--dev-bind", "/", "/", "--unshare-net", "--die-with-parent"])
+    own_network = next((w for w in ways if shutil.which(w[0]) and subprocess.run([*w, "true"], capture_output=True).returncode == 0), None)
+    if own_network is None:
+        pytest.skip("this computer does not let an account make a network of its own")
+    wait = [sys.executable, "-c", "import time; time.sleep(60)"]
+    browser = [*wait, f"--remote-debugging-port={port}", f"--user-data-dir={profile}"]
+    supervisor = [*wait, "chrome_agent.supervisor", str(port), "old", str(tmp_path / "r.json"), "0", profile]
+    observer = [*wait, "attach", "old", "+Page.loadEventFired"]
+    here = [*wait, f"--remote-debugging-port={port}", f"--user-data-dir={tmp_path / 'session-new'}"]
+    monkeypatch.setattr(snapshot, "_is_attach_argv", lambda argv: argv.index("attach") if "attach" in argv else None)
+    listed = lambda argv: [e for e in os.listdir("/proc") if e.isdigit() and desktop._read_argv(e) == argv]  # noqa: E731
+    running = []
+    for n, argv in enumerate((browser, supervisor, observer)):  # each from a script, so that the sandbox around it does not name them too
+        (tmp_path / f"start{n}").write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
+        (tmp_path / f"start{n}").chmod(0o755)
+        running.append(subprocess.Popen([*own_network, str(tmp_path / f"start{n}")]))
+    try:
+        deadline = time.monotonic() + 10
+        while not all(map(listed, (browser, supervisor, observer))) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert all(map(listed, (browser, supervisor, observer)))
+        found = lambda: unregistered.find_unregistered([str(tmp_path / "none.json")], session_root=str(tmp_path), min_age=0)  # noqa: E731
+        assert found() == [] and not {s["pid"] for s in unregistered._supervisor_processes()} & set(map(int, listed(supervisor)))
+        assert registry._cdp_port_claimants(port) == set()
+        assert not snapshot._attach_running(observer[observer.index("attach"):]) and not snapshot._process_running(observer)
+
+        running.append(subprocess.Popen(here))
+        while not listed(here) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert registry._cdp_port_claimants(port) == {str(tmp_path / "session-new")}
+        entry = tmp_path / "registry.json"
+        entry.write_text(json.dumps({"old": {"pid": 2 ** 22 - 1, "port": port, "user_data_dir": profile}}))
+        monkeypatch.setattr(registry, "_port_is_listening", lambda port: True)
+        monkeypatch.setattr(cdp_client, "get_ws_url", lambda **k: pytest.fail("it speaks to the browser here"))
+        assert "already dead" in registry.stop("old", registry_path=str(entry))
+        assert [b.pid for b in found()] == [running[-1].pid]
+    finally:
+        for process in running:
+            process.kill()
+            process.wait()
+
+
+def test_a_screen_in_a_container_is_not_the_screen_of_that_number_here(monkeypatch):
+    from chrome_agent import desktop
+
+    monkeypatch.setattr(desktop.os, "listdir", lambda path: ["41", "42"])
+    monkeypatch.setattr(desktop, "_read_argv", lambda pid: ["Xvfb", ":95"] if pid == "42" else ["chrome", "--remote-debugging-port=59224"])
+    monkeypatch.setattr(desktop, "process_display", lambda pid: ":95")
+    for beside, kind in (({"41"}, "desktop"), ({"41", "42"}, "virtual")):
+        monkeypatch.setattr(desktop, "runs_beside_us", lambda pid, beside=beside: pid in beside)
+        assert desktop.browser_placements([59224])[59224]["kind"] == kind
+        assert (desktop.virtual_display_server(":95") is not None) == (kind == "virtual")
+
+
+def test_a_snapshot_with_a_screen_is_read_where_there_are_no_file_locks(tmp_path, monkeypatch):
+    """As on Windows, which has no fcntl: `restore --display desktop` of a session saved on Linux."""
+    import json
+    from types import SimpleNamespace
+
+    from chrome_agent import snapshot
+
+    state, key = {"launch": {"virtual_display": {"display": ":95", "server": ["Xvfb", ":95"]}}}, os.urandom(32)
+    (tmp_path / "state.enc").write_bytes(snapshot.encrypt_bytes(json.dumps(state).encode(), key))
+    monkeypatch.delitem(sys.modules, "chrome_agent.virtual_display")
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    assert snapshot.read_state(SimpleNamespace(path=str(tmp_path)), key) == state
+
+
+def test_our_own_browser_that_hides_its_network_is_kept(tmp_path):
+    """A process of this account may hide itself in /proc (it is then root's there). It may be our browser: stop must ask it
+    to close, not call it dead."""
+    from chrome_agent import registry
+    child_code = ("import ctypes, socket, sys\n"
+                  "with socket.socket(fileno=int(sys.argv[1])):\n"
+                  "    assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0\n"
+                  "    print('ready', flush=True); input()\n")
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port, fd = listener.getsockname()[1], listener.fileno()
+        child = subprocess.Popen([sys.executable, "-c", child_code, str(fd), f"--remote-debugging-port={port}", f"--user-data-dir={profile}"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, pass_fds=(fd,))
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        try:
+            os.readlink(f"/proc/{child.pid}/ns/net")
+            pytest.skip("this account may look into every process")
+        except PermissionError:
+            pass
+        entry = tmp_path / "registry.json"
+        entry.write_text(json.dumps({"demo": {"port": port, "pid": gone.pid, "user_data_dir": str(profile)}}))
+        assert registry._cdp_port_claimants(port) == {str(profile)}
+        assert registry.lookup("demo", registry_path=str(entry)).alive
+        assert "already dead" not in registry.stop("demo", registry_path=str(entry))  # it asked it to close
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=5)

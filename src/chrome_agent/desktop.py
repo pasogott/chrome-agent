@@ -18,6 +18,8 @@ and in their original order.
 import os
 import subprocess
 
+from .utils import runs_beside_us
+
 
 def _xdotool(*args: str) -> str | None:
     try:
@@ -200,7 +202,7 @@ def process_display(pid: int) -> str | None:
 
 
 def virtual_display_servers() -> dict[str, list[str]]:
-    """Every running virtual X server: {":95": its command line}."""
+    """Every running virtual X server of this account: {":95": its command line}. One in a container has the same number, not the same screen."""
     servers: dict[str, list[str]] = {}
     try:
         entries = os.listdir("/proc")
@@ -210,7 +212,7 @@ def virtual_display_servers() -> dict[str, list[str]]:
         if not entry.isdigit():
             continue
         argv = _read_argv(entry)
-        if argv and os.path.basename(argv[0]) in _VIRTUAL_SERVERS:
+        if argv and os.path.basename(argv[0]) in _VIRTUAL_SERVERS and runs_beside_us(entry):
             for arg in argv[1:]:
                 if arg.startswith(":") and arg[1:].isdigit():
                     servers[arg] = argv
@@ -248,7 +250,8 @@ def browser_placements(ports: list[int]) -> dict[int, dict]:
         if os.path.basename(argv[0]) in _VIRTUAL_SERVERS:
             for arg in argv[1:]:
                 if arg.startswith(":") and arg[1:].isdigit():
-                    servers[arg] = argv
+                    if runs_beside_us(entry):
+                        servers[arg] = argv
                     break
             continue
         # Chrome rewrites its argv into one space-joined string.
@@ -256,7 +259,7 @@ def browser_placements(ports: list[int]) -> dict[int, dict]:
         if any(t.startswith("--type=") for t in tokens):
             continue  # renderer/GPU/utility helper, not the browser process
         for token in tokens:
-            if token in wanted:
+            if token in wanted and runs_beside_us(entry):
                 mains.setdefault(wanted[token], (int(entry), tokens))
                 break
 

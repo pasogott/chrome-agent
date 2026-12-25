@@ -263,6 +263,10 @@ def _print_static_usage() -> None:
     print("  launch [--display virtual|desktop] [--keep] [--headless] [--port PORT]")
     print("         [--audio silent|speakers] [--mic silent|real]")
     print("         [--fingerprint PATH] [--no-window-border] [--quiet-page] [--workspace N|spare]")
+    print("         [--webgl software|card]  WebGL for a site that refuses a browser without it. Use software.")
+    print("             Off by default. Chromium: \"SwiftShader is a high security risk due to JIT-ed code running")
+    print("             in Chromium's GPU process\"; it \"is not intended for running untrusted content\".")
+    print("             Use a throwaway browser, never one with a signed-in session.")
     print("         [-- CHROME_ARGS]                                       Launch Chrome")
     print("  status [<instance>]                                    List instances: display, owner, tabs")
     print("  status --unregistered                                  List chrome-agent browsers missing from the registry")
@@ -329,7 +333,8 @@ def _default_display() -> str:
     session goes on a managed virtual display, so it never lands on the
     user's screen and takes their focus; one from the user's own terminal
     goes on their desktop, as it always has. An agent that already runs on a
-    virtual display (``DISPLAY=:95`` with an Xvfb behind it) keeps using it.
+    virtual display (``DISPLAY=:95`` with an Xvfb behind it) keeps using it,
+    unless an older chrome-agent started it, open to every account.
     """
     from .desktop import virtual_display_server
     from .owner import is_agent_session
@@ -342,8 +347,10 @@ def _default_display() -> str:
         return chosen
     if not sys.platform.startswith("linux") or not is_agent_session():
         return "desktop"
+    from .virtual_display import is_open_to_others  # Linux only
+
     current = os.environ.get("DISPLAY")
-    if current and virtual_display_server(current):
+    if current and virtual_display_server(current) and not is_open_to_others(current):
         return "desktop"  # i.e. the inherited DISPLAY, already a virtual one
     return "virtual"
 
@@ -384,13 +391,14 @@ def _parse_display(args: list[str], i: int) -> str:
 
 async def _run_launch(args: list[str]) -> None:
     """Launch a browser with CDP enabled."""
-    from .launcher import BrowserNotFoundError, launch_browser
+    from .launcher import WEBGL_ARGS, BrowserNotFoundError, launch_browser
     from .owner import describe, find_owner
 
     fingerprint_path = None
     headless = False
     port_override = None
     window_border = True
+    webgl = None
     quiet_page = False
     display = None
     keep = False
@@ -431,6 +439,9 @@ async def _run_launch(args: list[str]) -> None:
         elif args[i] == "--headless":
             headless = True
             i += 1
+        elif args[i] == "--webgl":
+            webgl = _parse_choice(args, i, tuple(WEBGL_ARGS))
+            i += 2
         elif args[i] == "--no-window-border":
             window_border = False
             i += 1
@@ -462,6 +473,7 @@ async def _run_launch(args: list[str]) -> None:
             headless=headless,
             extra_args=extra_args,
             window_border=window_border,
+            **({"webgl": webgl} if webgl else {}),
             display=display,
             owner=owner,
             audio=audio,
